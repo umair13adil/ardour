@@ -107,6 +107,103 @@ R"mcp(
       }
     },
     {
+      "name": "session_set_tempo",
+      "title": "Set Tempo",
+      "description": "Set the session tempo (BPM) at the start of the session. MIDI regions follow the new tempo; audio regions keep their position in time. Undoable.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["bpm"],
+        "properties": {
+          "bpm": {
+            "type": "number",
+            "minimum": 20,
+            "maximum": 400
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["previousBpm", "bpm", "noteType", "beatsPerBar"],
+        "properties": {
+          "previousBpm": { "type": "number" },
+          "bpm": { "type": "number" },
+          "noteType": { "type": "integer" },
+          "beatsPerBar": { "type": "number" }
+        }
+      }
+    },
+    {
+      "name": "track_import_audio",
+      "title": "Import Audio Into Track",
+      "description": "Import an audio file (WAV, AIFF, FLAC, MP3, M4A, ...) into the session and place it on an existing audio track at positionSample, or at bar/beat (default: session start). The file is copied and converted to the session sample rate. Undoable.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["id", "path"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Audio track id"
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of the audio file"
+          },
+          "positionSample": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "bar": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "beat": {
+            "type": "number",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["trackId", "regionId", "name", "path", "channels", "positionSample", "lengthSamples", "sampleRate"],
+        "properties": {
+          "trackId": { "type": "string" },
+          "regionId": { "type": "string" },
+          "name": { "type": "string" },
+          "path": { "type": "string" },
+          "channels": { "type": "integer" },
+          "positionSample": { "type": "integer" },
+          "lengthSamples": { "type": "integer" },
+          "sampleRate": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "name": "region_remove",
+      "title": "Remove Region",
+      "description": "Remove one region (audio or MIDI) from its track's playlist. Undoable.",
+      "inputSchema": {
+        "type": "object",
+        "required": ["regionId"],
+        "properties": {
+          "regionId": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "required": ["regionId", "name", "removed"],
+        "properties": {
+          "regionId": { "type": "string" },
+          "name": { "type": "string" },
+          "removed": { "type": "boolean" }
+        }
+      }
+    },
+    {
       "name": "session_undo",
       "title": "Undo",
       "description": "Undo one or more operations from session history.",
