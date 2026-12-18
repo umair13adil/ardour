@@ -36,6 +36,10 @@
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
+#include <glib/gstdio.h>
+#include <glibmm/fileutils.h>
+#include <glibmm/miscutils.h>
+
 #include "pbd/basename.h"
 #include "pbd/controllable.h"
 #include "pbd/enumwriter.h"
@@ -50,7 +54,17 @@
 #include "ardour/amp.h"
 #include "ardour/audio_track.h"
 #include "ardour/audioregion.h"
+#include "ardour/broadcast_info.h"
 #include "ardour/dB.h"
+#include "ardour/export_channel.h"
+#include "ardour/export_channel_configuration.h"
+#include "ardour/export_filename.h"
+#include "ardour/export_format_specification.h"
+#include "ardour/export_handler.h"
+#include "ardour/export_status.h"
+#include "ardour/export_timespan.h"
+#include "ardour/io.h"
+#include "ardour/session_directory.h"
 #include "ardour/internal_send.h"
 #include "ardour/location.h"
 #include "ardour/midi_model.h"
@@ -4198,6 +4212,318 @@ handle_session_recall_mixer_scene_tool (ARDOUR::Session& session, const pt::ptre
 }
 
 static bool
+session_content_extent (ARDOUR::Session& session, samplepos_t& start, samplepos_t& end)
+{
+	bool found = false;
+	start      = 0;
+	end        = 0;
+
+	std::shared_ptr<ARDOUR::RouteList const> routes = session.get_routes ();
+	for (auto const& route : *routes) {
+		std::shared_ptr<ARDOUR::Track> track = std::dynamic_pointer_cast<ARDOUR::Track> (route);
+		if (!track || !track->playlist ()) {
+			continue;
+		}
+		if (track->playlist ()->n_regions () == 0) {
+			continue;
+		}
+		std::pair<Temporal::timepos_t, Temporal::timepos_t> ext = track->playlist ()->get_extent ();
+		const samplepos_t s = ext.first.samples ();
+		const samplepos_t e = ext.second.samples ();
+		if (e <= s) {
+			continue;
+		}
+		if (!found) {
+			start = s;
+			end   = e;
+			found = true;
+		} else {
+			start = std::min (start, s);
+			end   = std::max (end, e);
+		}
+	}
+	return found;
+}
+
+static std::string
+handle_session_export_tool (ARDOUR::Session& session, const pt::ptree& root, const std::string& id)
+{
+	const std::string args = "params.arguments";
+
+	/* format */
+	std::string format = root.get<std::string> (args + ".format", "wav");
+	std::transform (format.begin (), format.end (), format.begin (), ::tolower);
+	if (format != "wav" && format != "flac") {
+		return jsonrpc_error (id, -32602, "Invalid format (expected wav or flac)");
+	}
+
+	std::string sample_format = root.get<std::string> (args + ".sampleFormat", "int24");
+	std::string sf_enum;
+	if (sample_format == "int16") {
+		sf_enum = "SF_16";
+	} else if (sample_format == "int24") {
+		sf_enum = "SF_24";
+	} else if (sample_format == "float32") {
+		if (format == "flac") {
+			return jsonrpc_error (id, -32602, "FLAC does not support float32 (use int16 or int24)");
+		}
+		sf_enum = "SF_Float";
+	} else {
+		return jsonrpc_error (id, -32602, "Invalid sampleFormat (expected int16, int24 or float32)");
+	}
+
+	const bool   normalize         = root.get<bool> (args + ".normalize", false);
+	const double normalize_target  = root.get<double> (args + ".normalizeTargetDb", -1.0);
+	const int    timeout_seconds   = root.get<int> (args + ".timeoutSeconds", 1800);
+	if (!std::isfinite (normalize_target) || normalize_target > 0.0 || normalize_target < -40.0) {
+		return jsonrpc_error (id, -32602, "Invalid normalizeTargetDb (expected -40..0)");
+	}
+	if (timeout_seconds < 1 || timeout_seconds > 86400) {
+		return jsonrpc_error (id, -32602, "Invalid timeoutSeconds (expected 1..86400)");
+	}
+
+	/* output location */
+	std::string folder = root.get<std::string> (args + ".folder", "");
+	if (folder.empty ()) {
+		folder = session.session_directory ().export_path ();
+	}
+	if (!Glib::path_is_absolute (folder)) {
+		return jsonrpc_error (id, -32602, "folder must be an absolute path");
+	}
+	if (!Glib::file_test (folder, Glib::FILE_TEST_IS_DIR)) {
+		if (g_mkdir_with_parents (folder.c_str (), 0755) != 0) {
+			return jsonrpc_error (id, -32000, std::string ("Cannot create folder: ") + folder);
+		}
+	}
+
+	std::string name = root.get<std::string> (args + ".name", "");
+	if (name.empty ()) {
+		name = session.snap_name ();
+	}
+	{
+		const std::string ext = "." + format;
+		if (name.size () > ext.size () && name.compare (name.size () - ext.size (), ext.size (), ext) == 0) {
+			name = name.substr (0, name.size () - ext.size ());
+		}
+	}
+	if (name.find ('/') != std::string::npos || name.find ('\\') != std::string::npos || name == "." || name == "..") {
+		return jsonrpc_error (id, -32602, "name must be a plain file name (use folder for the directory)");
+	}
+
+	/* range */
+	const std::optional<int64_t> start_sample_opt = get_optional_std<int64_t> (root, args + ".startSample");
+	const std::optional<int64_t> end_sample_opt   = get_optional_std<int64_t> (root, args + ".endSample");
+	const std::optional<int>     start_bar_opt    = get_optional_std<int> (root, args + ".startBar");
+	const std::optional<int>     end_bar_opt      = get_optional_std<int> (root, args + ".endBar");
+	const double                 start_beat       = root.get<double> (args + ".startBeat", 1.0);
+	const double                 end_beat         = root.get<double> (args + ".endBeat", 1.0);
+
+	if ((start_sample_opt || end_sample_opt) && (start_bar_opt || end_bar_opt)) {
+		return jsonrpc_error (id, -32602, "Provide either sample or bar/beat range, not both");
+	}
+	if ((bool)start_sample_opt != (bool)end_sample_opt) {
+		return jsonrpc_error (id, -32602, "Provide both startSample and endSample");
+	}
+	if ((bool)start_bar_opt != (bool)end_bar_opt) {
+		return jsonrpc_error (id, -32602, "Provide both startBar and endBar");
+	}
+
+	samplepos_t start = 0;
+	samplepos_t end   = 0;
+	std::string range_source;
+
+	if (start_sample_opt) {
+		if (*start_sample_opt < 0 || *end_sample_opt <= *start_sample_opt) {
+			return jsonrpc_error (id, -32602, "Invalid sample range (expected 0 <= startSample < endSample)");
+		}
+		start        = (samplepos_t)*start_sample_opt;
+		end          = (samplepos_t)*end_sample_opt;
+		range_source = "samples";
+	} else if (start_bar_opt) {
+		std::string err;
+		if (!parse_bbt_target_sample (*start_bar_opt, start_beat, start, err)) {
+			return jsonrpc_error (id, -32602, std::string ("start: ") + err);
+		}
+		if (!parse_bbt_target_sample (*end_bar_opt, end_beat, end, err)) {
+			return jsonrpc_error (id, -32602, std::string ("end: ") + err);
+		}
+		if (end <= start) {
+			return jsonrpc_error (id, -32602, "Invalid bar range (end must be after start)");
+		}
+		range_source = "bbt";
+	} else {
+		ARDOUR::Location* srl = session.locations () ? session.locations ()->session_range_location () : nullptr;
+		if (srl && srl->end_sample () > srl->start_sample ()) {
+			start        = srl->start_sample ();
+			end          = srl->end_sample ();
+			range_source = "session_range";
+		} else if (session_content_extent (session, start, end)) {
+			range_source = "content_extent";
+		} else {
+			return jsonrpc_error (id, -32602, "Session has no session range and no regions; provide a range explicitly");
+		}
+	}
+
+	/* master bus */
+	if (!session.master_out ()) {
+		return jsonrpc_error (id, -32000, "Session has no master bus");
+	}
+	std::shared_ptr<ARDOUR::IO> master_io = session.master_out ()->output ();
+	if (!master_io || master_io->n_ports ().n_audio () == 0) {
+		return jsonrpc_error (id, -32000, "Master bus has no audio outputs");
+	}
+
+	std::shared_ptr<ARDOUR::ExportStatus> status = session.get_export_status ();
+	if (status && status->running ()) {
+		return jsonrpc_error (id, -32000, "Another export is already running");
+	}
+
+	std::shared_ptr<ARDOUR::ExportHandler> handler = session.get_export_handler ();
+
+	/* format specification */
+	std::ostringstream fmt;
+	fmt << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+	    << "<ExportFormatSpecification name=\"MCP-EXPORT\" id=\"3f1c6a52-9a0e-4b5e-8b7e-6d2b4f0c1a01\">";
+	if (format == "flac") {
+		fmt << "<Encoding id=\"F_FLAC\" type=\"T_Sndfile\" extension=\"flac\" name=\"FLAC\" has-sample-format=\"true\" channel-limit=\"8\"/>";
+	} else {
+		fmt << "<Encoding id=\"F_WAV\" type=\"T_Sndfile\" extension=\"wav\" name=\"WAV\" has-sample-format=\"true\" channel-limit=\"256\"/>";
+	}
+	fmt << "<SampleRate rate=\"" << session.nominal_sample_rate () << "\"/>"
+	    << "<SRCQuality quality=\"SRC_SincBest\"/>"
+	    << "<EncodingOptions>"
+	    << "<Option name=\"sample-format\" value=\"" << sf_enum << "\"/>"
+	    << "<Option name=\"dithering\" value=\"" << (sf_enum == "SF_16" ? "D_Tri" : "D_None") << "\"/>"
+	    << "<Option name=\"tag-metadata\" value=\"true\"/>"
+	    << "<Option name=\"tag-support\" value=\"" << (format == "flac" ? "true" : "false") << "\"/>"
+	    << "<Option name=\"broadcast-info\" value=\"false\"/>"
+	    << "</EncodingOptions>"
+	    << "<Processing>"
+	    << "<Normalize enabled=\"" << (normalize ? "true" : "false") << "\" target=\"" << normalize_target << "\"/>"
+	    << "<Silence><Start><Trim enabled=\"false\"/><Add enabled=\"false\">"
+	    << "<Duration format=\"Timecode\" hours=\"0\" minutes=\"0\" seconds=\"0\" frames=\"0\"/></Add></Start>"
+	    << "<End><Trim enabled=\"false\"/><Add enabled=\"false\">"
+	    << "<Duration format=\"Timecode\" hours=\"0\" minutes=\"0\" seconds=\"0\" frames=\"0\"/></Add></End></Silence>"
+	    << "</Processing>"
+	    << "</ExportFormatSpecification>";
+
+	XMLTree tree;
+	if (!tree.read_buffer (fmt.str ().c_str ()) || !tree.root ()) {
+		return jsonrpc_error (id, -32000, "Failed to build export format");
+	}
+
+	ARDOUR::ExportTimespanPtr                         tsp = handler->add_timespan ();
+	std::shared_ptr<ARDOUR::ExportChannelConfiguration> ccp = handler->add_channel_config ();
+	std::shared_ptr<ARDOUR::ExportFilename>           fnp = handler->add_filename ();
+	std::shared_ptr<ARDOUR::ExportFormatSpecification> fmp = handler->add_format (*tree.root ());
+	std::shared_ptr<ARDOUR::BroadcastInfo>            bci;
+
+	tsp->set_range (start, end);
+	tsp->set_range_id ("mcp");
+	tsp->set_name (name);
+	tsp->set_realtime (false);
+
+	for (uint32_t n = 0; n < master_io->n_ports ().n_audio (); ++n) {
+		ARDOUR::PortExportChannel* channel = new ARDOUR::PortExportChannel ();
+		channel->add_port (master_io->audio (n));
+		ARDOUR::ExportChannelPtr chan_ptr (channel);
+		ccp->register_channel (chan_ptr);
+	}
+
+	fnp->set_folder (folder);
+	fnp->set_timespan (tsp);
+	fnp->include_label          = false;
+	fnp->include_session        = false;
+	fnp->include_revision       = false;
+	fnp->include_channel_config = false;
+	fnp->include_format_name    = false;
+	fnp->include_channel        = false;
+	fnp->include_timespan       = true;
+	fnp->include_time           = false;
+	fnp->include_date           = false;
+
+	fmp->set_soundcloud_upload (false);
+
+	const std::string out_path = fnp->get_path (fmp);
+	const bool        existed  = Glib::file_test (out_path, Glib::FILE_TEST_EXISTS);
+
+	handler->add_export_config (tsp, ccp, fmp, fnp, bci);
+
+	const auto t0 = std::chrono::steady_clock::now ();
+
+	try {
+		if (0 != handler->do_export ()) {
+			handler->reset ();
+			return jsonrpc_error (id, -32000, "Export failed to start");
+		}
+	} catch (std::exception& e) {
+		handler->reset ();
+		return jsonrpc_error (id, -32000, std::string ("Export failed to start: ") + e.what ());
+	}
+
+	status = session.get_export_status ();
+	bool timed_out = false;
+	while (status->running ()) {
+		if (std::chrono::steady_clock::now () - t0 > std::chrono::seconds (timeout_seconds)) {
+			status->abort ();
+			timed_out = true;
+			break;
+		}
+		std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	}
+	while (timed_out && status->running ()) {
+		std::this_thread::sleep_for (std::chrono::milliseconds (20));
+	}
+
+	const bool aborted = status->aborted ();
+	status->finish (ARDOUR::TRS_UI);
+
+	const double elapsed = std::chrono::duration<double> (std::chrono::steady_clock::now () - t0).count ();
+
+	if (timed_out) {
+		return jsonrpc_error (id, -32000, "Export timed out and was aborted");
+	}
+	if (aborted) {
+		return jsonrpc_error (id, -32000, "Export was aborted");
+	}
+
+	int64_t file_size = -1;
+	GStatBuf st;
+	if (g_stat (out_path.c_str (), &st) == 0) {
+		file_size = (int64_t)st.st_size;
+	}
+	if (file_size < 0) {
+		return jsonrpc_error (id, -32000, std::string ("Export finished but file was not found: ") + out_path);
+	}
+
+	const double rate = (double)session.nominal_sample_rate ();
+
+	std::ostringstream structured;
+	structured << "{\"exported\":true"
+	           << ",\"path\":\"" << json_escape (out_path) << "\""
+	           << ",\"format\":\"" << format << "\""
+	           << ",\"sampleFormat\":\"" << sample_format << "\""
+	           << ",\"sampleRate\":" << session.nominal_sample_rate ()
+	           << ",\"channels\":" << master_io->n_ports ().n_audio ()
+	           << ",\"normalized\":" << (normalize ? "true" : "false")
+	           << ",\"overwroteExisting\":" << (existed ? "true" : "false")
+	           << ",\"fileSizeBytes\":" << file_size
+	           << ",\"range\":{\"source\":\"" << range_source << "\""
+	           << ",\"startSample\":" << start
+	           << ",\"endSample\":" << end
+	           << ",\"durationSeconds\":" << ((double)(end - start) / rate)
+	           << ",\"startBbt\":" << bbt_json_at_sample (start)
+	           << ",\"endBbt\":" << bbt_json_at_sample (end)
+	           << "}"
+	           << ",\"renderSeconds\":" << elapsed
+	           << "}";
+
+	return jsonrpc_result (
+	    id,
+	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Session exported\"}],\"structuredContent\":") + structured.str () + "}");
+}
+
+static bool
 dispatch_session_tool_call (ARDOUR::Session& session, const std::string& tool_name, const pt::ptree& root, const std::string& id, std::string& response)
 {
 	if (tool_name == "session/get_info") {
@@ -4206,6 +4532,10 @@ dispatch_session_tool_call (ARDOUR::Session& session, const std::string& tool_na
 	}
 	if (tool_name == "session/save") {
 		response = handle_session_save_tool (session, root, id);
+		return true;
+	}
+	if (tool_name == "session/export") {
+		response = handle_session_export_tool (session, root, id);
 		return true;
 	}
 	if (tool_name == "session/undo") {

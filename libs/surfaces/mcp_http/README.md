@@ -48,6 +48,7 @@ The server applies port changes immediately after committing the setting.
 - `session/quick_snapshot`
 - `session/store_mixer_scene`
 - `session/recall_mixer_scene`
+- `session/export`
 
 ## Transport
 - `transport/get_state`
@@ -122,6 +123,19 @@ The server applies port changes immediately after committing the setting.
 - `midi_note/edit`
 - `midi_note/get_json`
 - `midi_note/import_json`
+
+## Exporting the Mix
+
+`session/export` renders the master bus to a WAV or FLAC file (freewheel, faster than realtime) and returns the file path once it is written.
+
+- `format`: `wav` (default) or `flac`.
+- `sampleFormat`: `int16`, `int24` (default) or `float32` (WAV only). `int16` uses triangular dither.
+- `folder`: absolute output directory; defaults to the session's `export/` folder. `name`: file name without extension; defaults to the snapshot name. Existing files are overwritten.
+- `normalize` / `normalizeTargetDb` (default -1 dBFS when normalizing).
+- Range: `startSample`+`endSample`, or `startBar`+`endBar` (with optional `startBeat`/`endBeat`, default 1). Without a range it uses the session range, or the extent of all regions when no session range is set.
+- The call blocks until the export finishes (`timeoutSeconds`, default 1800). Other MCP requests wait meanwhile.
+
+Example: "Export bars 1 to 9 as a normalized 24-bit FLAC called demo-v1."
 
 ## Bulk MIDI JSON Notes
 
