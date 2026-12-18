@@ -43,6 +43,70 @@ R"mcp(
       }
     },
     {
+      "name": "session_export",
+      "title": "Export Mix",
+      "description": "Render the master bus to an audio file (WAV or FLAC) faster than realtime. Range defaults to the session range, or to the extent of all regions if no session range is set. Give either startSample/endSample or startBar/endBar (beats optional, default 1). Blocks until the file is written and returns its path.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string",
+            "enum": ["wav", "flac"]
+          },
+          "sampleFormat": {
+            "type": "string",
+            "enum": ["int16", "int24", "float32"]
+          },
+          "folder": {
+            "type": "string",
+            "description": "Absolute output directory. Defaults to the session's export folder."
+          },
+          "name": {
+            "type": "string",
+            "description": "File name without extension. Defaults to the snapshot name. Existing files are overwritten."
+          },
+          "normalize": {
+            "type": "boolean"
+          },
+          "normalizeTargetDb": {
+            "type": "number",
+            "minimum": -40,
+            "maximum": 0
+          },
+          "startSample": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "endSample": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "startBar": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "startBeat": {
+            "type": "number",
+            "minimum": 1
+          },
+          "endBar": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "endBeat": {
+            "type": "number",
+            "minimum": 1
+          },
+          "timeoutSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "session_undo",
       "title": "Undo",
       "description": "Undo one or more operations from session history.",
