@@ -63,7 +63,10 @@
 #include "ardour/export_handler.h"
 #include "ardour/export_status.h"
 #include "ardour/export_timespan.h"
+#include "ardour/import_status.h"
 #include "ardour/io.h"
+#include "ardour/smf_source.h"
+#include "ardour/utils.h"
 #include "ardour/session_directory.h"
 #include "ardour/internal_send.h"
 #include "ardour/location.h"
@@ -3945,6 +3948,8 @@ handle_track_set_fader_tool (ARDOUR::Session& session, const pt::ptree& root, co
 	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Track fader updated\"}],\"structuredContent\":") + structured + "}");
 }
 
+static std::string handle_track_import_audio_tool (ARDOUR::Session&, const pt::ptree&, const std::string&);
+
 static bool
 dispatch_track_tool_call (ARDOUR::Session& session, const std::string& tool_name, const pt::ptree& root, const std::string& id, std::string& response)
 {
@@ -3954,6 +3959,10 @@ dispatch_track_tool_call (ARDOUR::Session& session, const std::string& tool_name
 	}
 	if (tool_name == "track/get_regions") {
 		response = handle_track_get_regions_tool (session, root, id);
+		return true;
+	}
+	if (tool_name == "track/import_audio") {
+		response = handle_track_import_audio_tool (session, root, id);
 		return true;
 	}
 	if (tool_name == "track/get_fader") {
@@ -4523,6 +4532,197 @@ handle_session_export_tool (ARDOUR::Session& session, const pt::ptree& root, con
 	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Session exported\"}],\"structuredContent\":") + structured.str () + "}");
 }
 
+static std::string
+handle_session_set_tempo_tool (ARDOUR::Session& session, const pt::ptree& root, const std::string& id)
+{
+	const std::string           args = "params.arguments";
+	const std::optional<double> bpm  = get_optional_std<double> (root, args + ".bpm");
+	if (!bpm || !std::isfinite (*bpm) || *bpm < 20.0 || *bpm > 400.0) {
+		return jsonrpc_error (id, -32602, "Invalid bpm (expected 20..400)");
+	}
+
+	Temporal::TempoMap::WritableSharedPtr tmap = Temporal::TempoMap::write_copy ();
+	XMLNode*                              before = &tmap->get_state ();
+
+	const Temporal::TempoMetric metric   = tmap->metric_at (Temporal::timepos_t (0));
+	const double                previous = metric.tempo ().note_types_per_minute ();
+	const Temporal::Tempo       tempo (*bpm, metric.tempo ().note_type ());
+
+	/* Replace the tempo at the start of the session. Later tempo changes, if any, are kept. */
+	tmap->set_tempo (tempo, Temporal::timepos_t ());
+
+	session.begin_reversible_command ("set tempo");
+	Temporal::TempoMap::update (tmap);
+	XMLNode& after = tmap->get_state ();
+	session.add_command (new Temporal::TempoCommand ("set tempo", before, &after));
+	session.commit_reversible_command ();
+
+	const Temporal::TempoMetric now = Temporal::TempoMap::fetch ()->metric_at (Temporal::timepos_t (0));
+
+	std::ostringstream structured;
+	structured << "{\"previousBpm\":" << previous
+	           << ",\"bpm\":" << now.tempo ().note_types_per_minute ()
+	           << ",\"noteType\":" << (int)now.tempo ().note_type ()
+	           << ",\"beatsPerBar\":" << now.meter ().divisions_per_bar () << "}";
+
+	return jsonrpc_result (
+	    id,
+	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Tempo set\"}],\"structuredContent\":") + structured.str () + "}");
+}
+
+static std::string
+handle_track_import_audio_tool (ARDOUR::Session& session, const pt::ptree& root, const std::string& id)
+{
+	const std::string args     = "params.arguments";
+	const std::string route_id = root.get<std::string> (args + ".id", "");
+	const std::string path     = root.get<std::string> (args + ".path", "");
+
+	if (route_id.empty ()) {
+		return jsonrpc_error (id, -32602, "Missing track id");
+	}
+	if (path.empty () || !Glib::path_is_absolute (path)) {
+		return jsonrpc_error (id, -32602, "path must be an absolute path to an audio file");
+	}
+	if (!Glib::file_test (path, Glib::FILE_TEST_IS_REGULAR)) {
+		return jsonrpc_error (id, -32602, std::string ("File not found: ") + path);
+	}
+	if (ARDOUR::SMFSource::safe_midi_file_extension (path)) {
+		return jsonrpc_error (id, -32602, "MIDI files are not supported by this tool (expected an audio file)");
+	}
+
+	std::shared_ptr<ARDOUR::AudioTrack> track = std::dynamic_pointer_cast<ARDOUR::AudioTrack> (route_by_mcp_id (session, route_id));
+	if (!track) {
+		return jsonrpc_error (id, -32602, "Audio track not found");
+	}
+	std::shared_ptr<ARDOUR::Playlist> playlist = track->playlist ();
+	if (!playlist) {
+		return jsonrpc_error (id, -32000, "Track has no playlist");
+	}
+
+	/* position: sample, or bar/beat, default session start */
+	const std::optional<int64_t> position_sample = get_optional_std<int64_t> (root, args + ".positionSample");
+	const std::optional<int>     bar             = get_optional_std<int> (root, args + ".bar");
+	const double                 beat            = root.get<double> (args + ".beat", 1.0);
+	if (position_sample && bar) {
+		return jsonrpc_error (id, -32602, "Provide either positionSample or bar/beat, not both");
+	}
+	samplepos_t position = 0;
+	if (position_sample) {
+		if (*position_sample < 0) {
+			return jsonrpc_error (id, -32602, "positionSample must be >= 0");
+		}
+		position = (samplepos_t)*position_sample;
+	} else if (bar) {
+		std::string err;
+		if (!parse_bbt_target_sample (*bar, beat, position, err)) {
+			return jsonrpc_error (id, -32602, err);
+		}
+	}
+
+	ARDOUR::ImportStatus status;
+	status.total                   = 1;
+	status.current                 = 1;
+	status.quality                 = ARDOUR::SrcBest;
+	status.freeze                  = false;
+	status.replace_existing_source = false;
+	status.split_midi_channels     = false;
+	status.import_markers          = false;
+	status.midi_track_name_source  = ARDOUR::SMFFileAndTrackName;
+	status.paths.push_back (path);
+
+	session.import_files (status);
+
+	if (status.cancel || status.sources.empty ()) {
+		return jsonrpc_error (id, -32000, std::string ("Could not import ") + path + " (unsupported or unreadable audio file)");
+	}
+
+	ARDOUR::SourceList sources;
+	for (auto const& src : status.sources) {
+		sources.push_back (src);
+	}
+
+	/* whole-file region (shown in the region list), then a playlist copy */
+	std::string region_name = ARDOUR::region_name_from_path (path, false, false);
+	while (ARDOUR::RegionFactory::region_by_name (region_name)) {
+		region_name = ARDOUR::bump_name_once (region_name, '.');
+	}
+
+	PBD::PropertyList plist;
+	plist.add (ARDOUR::Properties::start, Temporal::timecnt_t (Temporal::AudioTime));
+	plist.add (ARDOUR::Properties::length, sources[0]->length ());
+	plist.add (ARDOUR::Properties::name, region_name);
+	plist.add (ARDOUR::Properties::layer, 0);
+	plist.add (ARDOUR::Properties::whole_file, true);
+	plist.add (ARDOUR::Properties::external, true);
+	plist.add (ARDOUR::Properties::opaque, true);
+
+	std::shared_ptr<ARDOUR::Region> whole = ARDOUR::RegionFactory::create (sources, plist);
+	if (!whole) {
+		return jsonrpc_error (id, -32000, "Failed to create region from imported audio");
+	}
+
+	std::shared_ptr<ARDOUR::Region> region = ARDOUR::RegionFactory::create (whole, true);
+	if (!region) {
+		return jsonrpc_error (id, -32000, "Failed to create playlist region");
+	}
+
+	session.begin_reversible_command ("import audio");
+	playlist->clear_changes ();
+	playlist->add_region (region, Temporal::timepos_t (position));
+	session.add_command (new PBD::StatefulDiffCommand (playlist));
+	session.commit_reversible_command ();
+
+	std::ostringstream structured;
+	structured << "{\"trackId\":\"" << json_escape (track->id ().to_s ()) << "\""
+	           << ",\"regionId\":\"" << json_escape (region->id ().to_s ()) << "\""
+	           << ",\"name\":\"" << json_escape (region->name ()) << "\""
+	           << ",\"path\":\"" << json_escape (path) << "\""
+	           << ",\"channels\":" << sources.size ()
+	           << ",\"positionSample\":" << region->position ().samples ()
+	           << ",\"lengthSamples\":" << region->length ().samples ()
+	           << ",\"sampleRate\":" << session.nominal_sample_rate () << "}";
+
+	return jsonrpc_result (
+	    id,
+	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Audio imported\"}],\"structuredContent\":") + structured.str () + "}");
+}
+
+static std::string
+handle_region_remove_tool (ARDOUR::Session& session, const pt::ptree& root, const std::string& id)
+{
+	const std::string region_id = root.get<std::string> ("params.arguments.regionId", "");
+	if (region_id.empty ()) {
+		return jsonrpc_error (id, -32602, "Missing regionId");
+	}
+	std::shared_ptr<ARDOUR::Region> region = region_by_mcp_id (region_id);
+	if (!region) {
+		return jsonrpc_error (id, -32602, "Region not found");
+	}
+	std::shared_ptr<ARDOUR::Playlist> playlist = region->playlist ();
+	if (!playlist) {
+		return jsonrpc_error (id, -32602, "Region is not on a playlist");
+	}
+
+	const std::string name = region->name ();
+
+	session.begin_reversible_command ("remove region");
+	playlist->clear_changes ();
+	playlist->clear_owned_changes ();
+	playlist->freeze ();
+	playlist->remove_region (region);
+	playlist->thaw ();
+	playlist->rdiff_and_add_command (&session);
+	session.commit_reversible_command ();
+
+	std::ostringstream structured;
+	structured << "{\"regionId\":\"" << json_escape (region_id) << "\",\"name\":\"" << json_escape (name)
+	           << "\",\"removed\":true}";
+
+	return jsonrpc_result (
+	    id,
+	    std::string ("{\"content\":[{\"type\":\"text\",\"text\":\"Region removed\"}],\"structuredContent\":") + structured.str () + "}");
+}
+
 static bool
 dispatch_session_tool_call (ARDOUR::Session& session, const std::string& tool_name, const pt::ptree& root, const std::string& id, std::string& response)
 {
@@ -4536,6 +4736,10 @@ dispatch_session_tool_call (ARDOUR::Session& session, const std::string& tool_na
 	}
 	if (tool_name == "session/export") {
 		response = handle_session_export_tool (session, root, id);
+		return true;
+	}
+	if (tool_name == "session/set_tempo") {
+		response = handle_session_set_tempo_tool (session, root, id);
 		return true;
 	}
 	if (tool_name == "session/undo") {
@@ -8294,6 +8498,10 @@ dispatch_midi_region_tool_call (ARDOUR::Session& session, const std::string& too
 	}
 	if (tool_name == "region/normalize") {
 		response = handle_region_normalize_tool (session, root, id);
+		return true;
+	}
+	if (tool_name == "region/remove") {
+		response = handle_region_remove_tool (session, root, id);
 		return true;
 	}
 	if (tool_name == "region/split") {
