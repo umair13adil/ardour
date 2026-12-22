@@ -49,6 +49,7 @@ The server applies port changes immediately after committing the setting.
 - `session/store_mixer_scene`
 - `session/recall_mixer_scene`
 - `session/export`
+- `session/set_tempo`
 
 ## Transport
 - `transport/get_state`
@@ -108,6 +109,7 @@ The server applies port changes immediately after committing the setting.
 
 ## Regions (Audio and MIDI)
 - `track/get_regions`
+- `track/import_audio`
 - `region/get_info`
 - `region/move`
 - `region/copy`
@@ -115,6 +117,7 @@ The server applies port changes immediately after committing the setting.
 - `region/split`
 - `region/set_gain`
 - `region/normalize`
+- `region/remove`
 
 ## MIDI Regions and Notes
 - `midi_region/add`
@@ -136,6 +139,16 @@ The server applies port changes immediately after committing the setting.
 - The call blocks until the export finishes (`timeoutSeconds`, default 1800). Other MCP requests wait meanwhile.
 
 Example: "Export bars 1 to 9 as a normalized 24-bit FLAC called demo-v1."
+
+## Importing Audio, Tempo and Removing Regions
+
+- `track/import_audio` copies an audio file (anything libsndfile or CoreAudio can read: WAV, AIFF, FLAC, MP3, M4A) into the session, converts it to the session sample rate, and places it on an existing audio track at `positionSample` or `bar`/`beat` (default: session start). Returns the new `regionId`.
+- `session/set_tempo` sets the BPM at the start of the session. MIDI regions follow the new tempo; audio regions stay where they are in time.
+- `region/remove` takes one region off its track.
+
+All three are undoable with `session/undo`.
+
+Example: "Import ~/Music/demo.wav onto the Vocal track at bar 2, then set the tempo to 92."
 
 ## Bulk MIDI JSON Notes
 
